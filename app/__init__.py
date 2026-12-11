@@ -1,1 +1,1 @@
-"""MediGPT backend package."""
+"""MediGPT simple FastAPI + SQLAlchemy backend."""
