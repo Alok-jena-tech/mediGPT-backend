@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import settings
 from app.database import check_db_health, create_tables, engine
-from app.routes import auth
+from app.routes import auth, patient
 
 logger = logging.getLogger(__name__)
 
@@ -56,3 +56,4 @@ async def health_check(response: Response) -> dict:
 
 
 app.include_router(auth.router, prefix="/api/v1")
+app.include_router(patient.router, prefix="/api/v1")
