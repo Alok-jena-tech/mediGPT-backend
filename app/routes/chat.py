@@ -1,0 +1,448 @@
+import json
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import StreamingResponse
+from langchain_core.language_models.chat_models import BaseChatModel
+from sqlalchemy import delete, desc, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.ai.llm_factory import (
+    build_langchain_messages,
+    generate_dynamic_follow_ups,
+    get_chat_model,
+    stream_chat_tokens,
+)
+from app.ai.safety import (
+    build_medical_system_prompt,
+    detect_emergency_symptoms,
+)
+from app.config import settings
+from app.database import get_db
+from app.models.chat import Conversation, Message
+from app.models.patient import PatientProfile
+from app.models.user import User
+from app.rag.embeddings import EmbedderProtocol
+from app.rag.retriever import format_rag_context_block, retrieve_medical_context
+from app.rag.vector_store import VectorStoreProtocol
+from app.routes.auth import get_current_user
+from app.routes.kb import get_kb_embedder, get_kb_vector_store
+from app.schemas.chat import (
+    ChatSendRequest,
+    ConversationCreate,
+    ConversationOut,
+    ConversationRename,
+    MessageOut,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/chat", tags=["AI Medical Chat"])
+
+
+def get_llm_factory() -> Callable[[], BaseChatModel]:
+    """Return LLM builder function (easily overridable in Pytest)."""
+    return get_chat_model
+
+
+async def _prepare_rag_context(
+    *,
+    db: AsyncSession,
+    query: str,
+    embedder: EmbedderProtocol,
+    vector_store: VectorStoreProtocol,
+) -> tuple[str, list[dict]]:
+    _, citations = await retrieve_medical_context(
+        db=db,
+        query=query,
+        embedder=embedder,
+        vector_store=vector_store,
+    )
+    return format_rag_context_block(citations), citations
+
+
+def _sse_event(event: str, payload: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(payload, default=str)}\n\n"
+
+
+def _make_title(first_message: str) -> str:
+    cleaned = " ".join(first_message.strip().split())
+    return cleaned[:60] + ("..." if len(cleaned) > 60 else "")
+
+
+async def _get_owned_conversation(
+    db: AsyncSession, conversation_id: UUID, user_id: UUID
+) -> Conversation:
+    conv = await db.scalar(
+        select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
+    )
+    if conv is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversation not found",
+        )
+    return conv
+
+
+@router.get("/conversations", response_model=list[ConversationOut])
+async def list_conversations(
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> list[ConversationOut]:
+    """List the logged-in patient's conversations newest-first."""
+    rows = (
+        await db.scalars(
+            select(Conversation)
+            .where(Conversation.user_id == current_user.id)
+            .order_by(desc(Conversation.updated_at))
+        )
+    ).all()
+    return [ConversationOut.model_validate(row) for row in rows]
+
+
+@router.post(
+    "/conversations",
+    response_model=ConversationOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_conversation(
+    body: ConversationCreate,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> ConversationOut:
+    """Create a new conversation thread."""
+    title = body.title.strip() if body.title and body.title.strip() else "New Medical Chat"
+    conv = Conversation(user_id=current_user.id, title=title)
+    db.add(conv)
+    await db.commit()
+    await db.refresh(conv)
+    return ConversationOut.model_validate(conv)
+
+
+@router.patch("/conversations/{conversation_id}", response_model=ConversationOut)
+async def rename_conversation(
+    conversation_id: UUID,
+    body: ConversationRename,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> ConversationOut:
+    """Rename a conversation owned by the logged-in user."""
+    conv = await _get_owned_conversation(db, conversation_id, current_user.id)
+    conv.title = body.title.strip()
+    conv.updated_at = datetime.now(UTC)
+    await db.commit()
+    await db.refresh(conv)
+    return ConversationOut.model_validate(conv)
+
+
+@router.delete("/conversations/{conversation_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_conversation(
+    conversation_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> Response:
+    """Delete a conversation and all of its messages."""
+    conv = await _get_owned_conversation(db, conversation_id, current_user.id)
+    await db.execute(delete(Message).where(Message.conversation_id == conv.id))
+    await db.delete(conv)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/conversations/{conversation_id}/messages", response_model=list[MessageOut])
+async def get_conversation_messages(
+    conversation_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+) -> list[MessageOut]:
+    """Return ordered messages inside a conversation."""
+    await _get_owned_conversation(db, conversation_id, current_user.id)
+    rows = (
+        await db.scalars(
+            select(Message)
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == current_user.id,
+            )
+            .order_by(Message.created_at.asc())
+        )
+    ).all()
+    return [MessageOut.model_validate(row) for row in rows]
+
+
+@router.post("/conversations/{conversation_id}/stream")
+async def stream_chat_message(
+    conversation_id: UUID,
+    body: ChatSendRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    llm_factory: Annotated[Callable[[], BaseChatModel], Depends(get_llm_factory)],
+    embedder: Annotated[EmbedderProtocol, Depends(get_kb_embedder)],
+    vector_store: Annotated[VectorStoreProtocol, Depends(get_kb_vector_store)],
+) -> StreamingResponse:
+    """Save user prompt, check clinical safety, inject patient memory, and stream AI reply."""
+    conv = await _get_owned_conversation(db, conversation_id, current_user.id)
+    model = llm_factory()
+
+    user_text = body.content.strip()
+    is_emergency, emergency_msg = detect_emergency_symptoms(user_text)
+
+    # Load last 10 messages for context BEFORE appending the new prompt
+    recent_rows = (
+        await db.scalars(
+            select(Message)
+            .where(Message.conversation_id == conv.id)
+            .order_by(desc(Message.created_at))
+            .limit(10)
+        )
+    ).all()
+    history_pairs = [(m.role, m.content) for m in reversed(recent_rows)]
+
+    profile = await db.scalar(
+        select(PatientProfile).where(PatientProfile.user_id == current_user.id)
+    )
+    rag_block, citations = await _prepare_rag_context(
+        db=db,
+        query=user_text,
+        embedder=embedder,
+        vector_store=vector_store,
+    )
+    system_prompt = build_medical_system_prompt(
+        profile=profile,
+        is_emergency=is_emergency,
+        rag_context=rag_block,
+    )
+    lc_messages = build_langchain_messages(
+        system_prompt=system_prompt,
+        history_rows=history_pairs,
+        user_message=user_text,
+    )
+
+    user_msg = Message(
+        conversation_id=conv.id,
+        user_id=current_user.id,
+        role="user",
+        content=user_text,
+        emergency_alert=is_emergency,
+        follow_ups=[],
+    )
+    db.add(user_msg)
+    if conv.title == "New Medical Chat":
+        conv.title = _make_title(user_text)
+    conv.updated_at = datetime.now(UTC)
+    await db.commit()
+    await db.refresh(user_msg)
+
+    async def event_stream():
+        yield _sse_event(
+            "meta",
+            {
+                "emergency_alert": is_emergency,
+                "emergency_message": emergency_msg,
+                "user_message": MessageOut.model_validate(user_msg).model_dump(mode="json"),
+                "conversation_title": conv.title,
+                "citations": citations,
+            },
+        )
+
+        collected_chunks: list[str] = []
+        try:
+            async for token in stream_chat_tokens(model=model, messages=lc_messages):
+                collected_chunks.append(token)
+                yield _sse_event("token", {"token": token})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LLM streaming failed (%s): %s", type(exc).__name__, exc)
+            yield _sse_event(
+                "error",
+                {"message": "Unable to generate AI response right now. Check your LLM API key."},
+            )
+            return
+
+        full_reply = "".join(collected_chunks).strip()
+        if not full_reply:
+            full_reply = (
+                "I could not generate a complete answer. Please try asking again or "
+                "consult a qualified healthcare professional."
+            )
+
+        follow_ups = await generate_dynamic_follow_ups(
+            model=model,
+            user_message=user_text,
+            assistant_reply=full_reply,
+            is_emergency=is_emergency,
+        )
+        ai_msg = Message(
+            conversation_id=conv.id,
+            user_id=current_user.id,
+            role="assistant",
+            content=full_reply,
+            emergency_alert=is_emergency,
+            follow_ups=follow_ups,
+            citations=citations,
+            model_used=f"{settings.LLM_PROVIDER}:{settings.LLM_MODEL}",
+        )
+        db.add(ai_msg)
+        conv.updated_at = datetime.now(UTC)
+        await db.commit()
+        await db.refresh(ai_msg)
+
+        yield _sse_event(
+            "done",
+            {
+                "message": MessageOut.model_validate(ai_msg).model_dump(mode="json"),
+                "conversation_title": conv.title,
+            },
+        )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/messages/{message_id}/regenerate")
+async def regenerate_assistant_message(
+    message_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    llm_factory: Annotated[Callable[[], BaseChatModel], Depends(get_llm_factory)],
+    embedder: Annotated[EmbedderProtocol, Depends(get_kb_embedder)],
+    vector_store: Annotated[VectorStoreProtocol, Depends(get_kb_vector_store)],
+) -> StreamingResponse:
+    """Regenerate an assistant message or new answer using the preceding user prompt."""
+    row = (
+        await db.execute(
+            select(Message, Conversation)
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .where(
+                Message.id == message_id,
+                Conversation.user_id == current_user.id,
+            )
+        )
+    ).first()
+    if row is None or row[0].role != "assistant":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Assistant message not found",
+        )
+
+    target_msg, conv = row
+    model = llm_factory()
+
+    # Load messages up to target_msg to find the preceding user prompt + prior history
+    prior_msgs = (
+        await db.scalars(
+            select(Message)
+            .where(
+                Message.conversation_id == conv.id,
+                Message.created_at <= target_msg.created_at,
+                Message.id != target_msg.id,
+            )
+            .order_by(Message.created_at.asc())
+        )
+    ).all()
+
+    last_user_msg = next(
+        (m for m in reversed(prior_msgs) if m.role == "user"),
+        None,
+    )
+    if last_user_msg is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No user prompt found to regenerate",
+        )
+
+    history_pairs = [
+        (m.role, m.content)
+        for m in prior_msgs[:-1][-10:]
+    ]
+    is_emergency, emergency_msg = detect_emergency_symptoms(last_user_msg.content)
+
+    profile = await db.scalar(
+        select(PatientProfile).where(PatientProfile.user_id == current_user.id)
+    )
+    rag_block, citations = await _prepare_rag_context(
+        db=db,
+        query=last_user_msg.content,
+        embedder=embedder,
+        vector_store=vector_store,
+    )
+    system_prompt = build_medical_system_prompt(
+        profile=profile,
+        is_emergency=is_emergency,
+        rag_context=rag_block,
+    )
+    lc_messages = build_langchain_messages(
+        system_prompt=system_prompt,
+        history_rows=history_pairs,
+        user_message=last_user_msg.content,
+    )
+
+    async def event_stream():
+        yield _sse_event(
+            "meta",
+            {
+                "emergency_alert": is_emergency,
+                "emergency_message": emergency_msg,
+                "replaced_message_id": str(target_msg.id),
+                "conversation_title": conv.title,
+                "citations": citations,
+            },
+        )
+
+        collected: list[str] = []
+        try:
+            async for token in stream_chat_tokens(model=model, messages=lc_messages):
+                collected.append(token)
+                yield _sse_event("token", {"token": token})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("LLM regenerate failed (%s): %s", type(exc).__name__, exc)
+            yield _sse_event(
+                "error",
+                {"message": "Unable to regenerate response right now."},
+            )
+            return
+
+        new_content = "".join(collected).strip() or target_msg.content
+        target_msg.content = new_content
+        target_msg.emergency_alert = is_emergency
+        target_msg.follow_ups = await generate_dynamic_follow_ups(
+            model=model,
+            user_message=last_user_msg.content,
+            assistant_reply=new_content,
+            is_emergency=is_emergency,
+        )
+        target_msg.citations = citations
+        target_msg.model_used = f"{settings.LLM_PROVIDER}:{settings.LLM_MODEL}"
+        conv.updated_at = datetime.now(UTC)
+        await db.commit()
+        await db.refresh(target_msg)
+
+        yield _sse_event(
+            "done",
+            {
+                "message": MessageOut.model_validate(target_msg).model_dump(mode="json"),
+                "conversation_title": conv.title,
+            },
+        )
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )

@@ -32,6 +32,13 @@ async def create_tables() -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if conn.dialect.name == "postgresql":
+            await conn.execute(
+                text(
+                    "ALTER TABLE messages ADD COLUMN IF NOT EXISTS "
+                    "citations JSON NOT NULL DEFAULT '[]'::json"
+                )
+            )
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:
