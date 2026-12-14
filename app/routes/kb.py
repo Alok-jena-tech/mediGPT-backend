@@ -65,6 +65,18 @@ def _sanitize_filename(name: str) -> str:
     return cleaned or "document.pdf"
 
 
+async def _has_indexed_document(db: AsyncSession, version_id: UUID) -> bool:
+    doc_id = await db.scalar(
+        select(KnowledgeDocument.id)
+        .where(
+            KnowledgeDocument.version_id == version_id,
+            KnowledgeDocument.status == "indexed",
+        )
+        .limit(1)
+    )
+    return doc_id is not None
+
+
 async def _version_to_out(
     db: AsyncSession, version: KnowledgeBaseVersion
 ) -> KBVersionOut:
@@ -169,6 +181,12 @@ async def activate_kb_version(
             status_code=status.HTTP_404_NOT_FOUND, detail="KB version not found"
         )
 
+    if not await _has_indexed_document(db, version_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Upload and index at least one document before activating this KB version.",
+        )
+
     await db.execute(
         update(KnowledgeBaseVersion)
         .where(KnowledgeBaseVersion.is_active.is_(True))
@@ -198,10 +216,10 @@ async def delete_kb_version(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="KB version not found"
         )
-    if target.is_active:
+    if target.is_active and await _has_indexed_document(db, version_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Activate another KB version before deleting the active version.",
+            detail="Activate another KB version before deleting an active version with documents.",
         )
 
     await vector_store.delete_namespace(namespace=target.pinecone_namespace)

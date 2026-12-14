@@ -106,20 +106,30 @@ class PineconeVectorStore:
             results.append({"id": getattr(match, "id", ""), "score": score, "metadata": metadata})
         return results
 
-    def _delete_doc_sync(self, namespace: str, document_id: str) -> None:
+    def _get_existing_index_sync(self):
+        from pinecone import Pinecone
+
         if not self.is_configured:
-            return
-        index = self._get_index_sync()
+            return None
+        pc = Pinecone(api_key=self.api_key)
+        if not pc.has_index(self.index_name):
+            return None
+        return pc.Index(self.index_name)
+
+    def _delete_doc_sync(self, namespace: str, document_id: str) -> None:
         try:
+            index = self._get_existing_index_sync()
+            if index is None:
+                return
             index.delete(filter={"doc_id": {"$eq": document_id}}, namespace=namespace)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Pinecone delete filter failed for doc %s: %s", document_id, exc)
 
     def _delete_namespace_sync(self, namespace: str) -> None:
-        if not self.is_configured:
-            return
-        index = self._get_index_sync()
         try:
+            index = self._get_existing_index_sync()
+            if index is None:
+                return
             index.delete(delete_all=True, namespace=namespace)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Pinecone delete namespace '%s' skipped: %s", namespace, exc)

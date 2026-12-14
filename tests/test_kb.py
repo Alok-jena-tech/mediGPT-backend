@@ -145,6 +145,12 @@ async def test_kb_versioning_indexing_and_chat_rag_citations(tmp_path, monkeypat
             v1_id = v1_res.json()["id"]
             assert v1_res.json()["is_active"] is False
 
+            # Cannot activate empty KB version without indexed documents
+            empty_act = await client.post(
+                f"/api/v1/kb/versions/{v1_id}/activate", headers=admin_headers
+            )
+            assert empty_act.status_code == 400
+
             # 3. Upload guideline file into v1 (runs BackgroundTasks indexer inline in ASGI)
             upload_res = await client.post(
                 f"/api/v1/kb/versions/{v1_id}/documents",
@@ -218,7 +224,17 @@ async def test_kb_versioning_indexing_and_chat_rag_citations(tmp_path, monkeypat
                 json={"version_label": "v2.0"},
             )
             v2_id = v2_res.json()["id"]
-            await client.post(f"/api/v1/kb/versions/{v2_id}/activate", headers=admin_headers)
+            v2_upload = await client.post(
+                f"/api/v1/kb/versions/{v2_id}/documents",
+                headers=admin_headers,
+                data={"title": "Updated Guideline"},
+                files={"file": ("v2.txt", b"Updated blood pressure threshold notes.", "text/plain")},
+            )
+            assert v2_upload.status_code == 201
+            act_v2 = await client.post(
+                f"/api/v1/kb/versions/{v2_id}/activate", headers=admin_headers
+            )
+            assert act_v2.status_code == 200
 
             del_doc = await client.delete(
                 f"/api/v1/kb/documents/{doc_id}", headers=admin_headers
