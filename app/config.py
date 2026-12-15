@@ -30,6 +30,7 @@ class Settings(BaseSettings):
 
     # Medical RAG & Knowledge Base settings
     KB_UPLOAD_DIR: str = "uploads/kb"
+    REPORT_UPLOAD_DIR: str = "uploads/reports"
     HUGGINGFACEHUB_API_TOKEN: str = ""
     HF_EMBEDDING_MODEL: str = "sentence-transformers/all-MiniLM-L6-v2"
     PINECONE_API_KEY: str = ""

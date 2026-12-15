@@ -128,6 +128,23 @@ async def test_conversation_crud_streaming_and_regenerate() -> None:
             assert regen.status_code == 200
             assert "event: done" in regen.text
 
+            # Attach a report file directly in chat and stream
+            file_stream = await client.post(
+                f"/api/v1/chat/conversations/{conv_id}/stream-file",
+                headers=headers,
+                data={"content": "Summarize this lab result"},
+                files={
+                    "file": (
+                        "quick_lab.txt",
+                        b"HbA1c: 6.7 percent high",
+                        "text/plain",
+                    )
+                },
+            )
+            assert file_stream.status_code == 200
+            assert "event: done" in file_stream.text
+            assert "6.7 percent high" in fake_llm.received_messages[-1].content
+
             # Rename & Delete conversation
             renamed = await client.patch(
                 f"/api/v1/chat/conversations/{conv_id}",

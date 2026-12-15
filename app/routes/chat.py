@@ -2,10 +2,11 @@ import json
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from langchain_core.language_models.chat_models import BaseChatModel
 from sqlalchemy import delete, desc, select
@@ -17,6 +18,7 @@ from app.ai.llm_factory import (
     get_chat_model,
     stream_chat_tokens,
 )
+from app.ai.report_analyzer import extract_lab_report_text
 from app.ai.safety import (
     build_medical_system_prompt,
     detect_emergency_symptoms,
@@ -30,7 +32,13 @@ from app.rag.embeddings import EmbedderProtocol
 from app.rag.retriever import format_rag_context_block, retrieve_medical_context
 from app.rag.vector_store import VectorStoreProtocol
 from app.routes.auth import get_current_user
-from app.routes.kb import get_kb_embedder, get_kb_vector_store
+from app.routes.kb import (
+    ALLOWED_EXTENSIONS,
+    MAX_FILE_BYTES,
+    _sanitize_filename,
+    get_kb_embedder,
+    get_kb_vector_store,
+)
 from app.schemas.chat import (
     ChatSendRequest,
     ConversationCreate,
@@ -178,22 +186,21 @@ async def get_conversation_messages(
     return [MessageOut.model_validate(row) for row in rows]
 
 
-@router.post("/conversations/{conversation_id}/stream")
-async def stream_chat_message(
-    conversation_id: UUID,
-    body: ChatSendRequest,
-    current_user: Annotated[User, Depends(get_current_user)],
-    db: Annotated[AsyncSession, Depends(get_db)],
-    llm_factory: Annotated[Callable[[], BaseChatModel], Depends(get_llm_factory)],
-    embedder: Annotated[EmbedderProtocol, Depends(get_kb_embedder)],
-    vector_store: Annotated[VectorStoreProtocol, Depends(get_kb_vector_store)],
+async def _stream_chat_response(
+    *,
+    conv: Conversation,
+    current_user: User,
+    db: AsyncSession,
+    model: BaseChatModel,
+    embedder: EmbedderProtocol,
+    vector_store: VectorStoreProtocol,
+    display_user_text: str,
+    llm_user_text: str,
+    rag_query: str,
+    title_seed: str,
 ) -> StreamingResponse:
-    """Save user prompt, check clinical safety, inject patient memory, and stream AI reply."""
-    conv = await _get_owned_conversation(db, conversation_id, current_user.id)
-    model = llm_factory()
-
-    user_text = body.content.strip()
-    is_emergency, emergency_msg = detect_emergency_symptoms(user_text)
+    """Shared SSE streaming flow for plain chat prompts and attached PDF/text reports."""
+    is_emergency, emergency_msg = detect_emergency_symptoms(llm_user_text[:3000])
 
     # Load last 10 messages for context BEFORE appending the new prompt
     recent_rows = (
@@ -211,7 +218,7 @@ async def stream_chat_message(
     )
     rag_block, citations = await _prepare_rag_context(
         db=db,
-        query=user_text,
+        query=rag_query[:1000],
         embedder=embedder,
         vector_store=vector_store,
     )
@@ -223,20 +230,20 @@ async def stream_chat_message(
     lc_messages = build_langchain_messages(
         system_prompt=system_prompt,
         history_rows=history_pairs,
-        user_message=user_text,
+        user_message=llm_user_text,
     )
 
     user_msg = Message(
         conversation_id=conv.id,
         user_id=current_user.id,
         role="user",
-        content=user_text,
+        content=display_user_text,
         emergency_alert=is_emergency,
         follow_ups=[],
     )
     db.add(user_msg)
     if conv.title == "New Medical Chat":
-        conv.title = _make_title(user_text)
+        conv.title = _make_title(title_seed)
     conv.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(user_msg)
@@ -275,7 +282,7 @@ async def stream_chat_message(
 
         follow_ups = await generate_dynamic_follow_ups(
             model=model,
-            user_message=user_text,
+            user_message=display_user_text,
             assistant_reply=full_reply,
             is_emergency=is_emergency,
         )
@@ -309,6 +316,101 @@ async def stream_chat_message(
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.post("/conversations/{conversation_id}/stream")
+async def stream_chat_message(
+    conversation_id: UUID,
+    body: ChatSendRequest,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    llm_factory: Annotated[Callable[[], BaseChatModel], Depends(get_llm_factory)],
+    embedder: Annotated[EmbedderProtocol, Depends(get_kb_embedder)],
+    vector_store: Annotated[VectorStoreProtocol, Depends(get_kb_vector_store)],
+) -> StreamingResponse:
+    """Save user prompt, check clinical safety, inject patient memory, and stream AI reply."""
+    conv = await _get_owned_conversation(db, conversation_id, current_user.id)
+    model = llm_factory()
+    user_text = body.content.strip()
+
+    return await _stream_chat_response(
+        conv=conv,
+        current_user=current_user,
+        db=db,
+        model=model,
+        embedder=embedder,
+        vector_store=vector_store,
+        display_user_text=user_text,
+        llm_user_text=user_text,
+        rag_query=user_text,
+        title_seed=user_text,
+    )
+
+
+@router.post("/conversations/{conversation_id}/stream-file")
+async def stream_chat_with_file(
+    conversation_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    llm_factory: Annotated[Callable[[], BaseChatModel], Depends(get_llm_factory)],
+    embedder: Annotated[EmbedderProtocol, Depends(get_kb_embedder)],
+    vector_store: Annotated[VectorStoreProtocol, Depends(get_kb_vector_store)],
+    file: Annotated[UploadFile, File(...)],
+    content: Annotated[str, Form()] = "",
+) -> StreamingResponse:
+    """Attach a PDF/TXT/MD medical report directly in chat and stream an explanation."""
+    conv = await _get_owned_conversation(db, conversation_id, current_user.id)
+
+    safe_name = _sanitize_filename(file.filename or "report.pdf")
+    if Path(safe_name).suffix.lower() not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only .pdf, .txt, and .md files can be attached in chat.",
+        )
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Attached file is empty.",
+        )
+    if len(raw_bytes) > MAX_FILE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Attached file exceeds the 15 MB upload limit.",
+        )
+
+    model = llm_factory()
+
+    tmp_dir = Path(settings.REPORT_UPLOAD_DIR) / "chat_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = tmp_dir / f"{uuid4()}_{safe_name}"
+    tmp_path.write_bytes(raw_bytes)
+    try:
+        _, extracted_text = await extract_lab_report_text(tmp_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    user_prompt = content.strip() or "Please explain this attached medical document clearly."
+    display_text = f"Attached file: {safe_name}\n\n{user_prompt}"
+    llm_prompt = (
+        f"{user_prompt}\n\n"
+        f"[ATTACHED DOCUMENT: {safe_name}]\n"
+        f"{extracted_text[:8000]}"
+    )
+
+    return await _stream_chat_response(
+        conv=conv,
+        current_user=current_user,
+        db=db,
+        model=model,
+        embedder=embedder,
+        vector_store=vector_store,
+        display_user_text=display_text,
+        llm_user_text=llm_prompt,
+        rag_query=f"{user_prompt} {extracted_text[:600]}",
+        title_seed=content.strip() or Path(safe_name).stem.replace("_", " "),
     )
 
 
