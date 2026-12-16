@@ -8,9 +8,10 @@ from app.ai.llm_factory import generate_dynamic_follow_ups
 from app.ai.safety import build_medical_system_prompt, detect_emergency_symptoms
 from app.database import Base, get_db
 from app.main import app
+from app.models.kb import KnowledgeBaseVersion
 from app.models.patient import PatientProfile
-from app.routes.chat import get_llm_factory
-from app.routes.kb import get_kb_vector_store
+from app.routes.chat import get_llm_factory, get_vision_llm_factory
+from app.routes.kb import get_kb_embedder, get_kb_vector_store
 
 
 class FakeStreamingLLM:
@@ -201,3 +202,186 @@ async def test_dynamic_follow_ups_and_fallback() -> None:
         is_emergency=True,
     )
     assert "ambulance" in emergency_follow_ups[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_with_medical_image_and_validation() -> None:
+    engine = await _setup_test_db()
+    fake_vision_llm = FakeStreamingLLM()
+    app.dependency_overrides[get_vision_llm_factory] = lambda: (lambda: fake_vision_llm)
+    app.dependency_overrides[get_kb_vector_store] = lambda: SimpleNamespace(is_configured=False)
+
+    # Minimal valid 1x1 PNG header + bytes
+    valid_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00"
+        b"\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            reg = await client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "visionpatient@example.com",
+                    "full_name": "Asha Nair",
+                    "password": "Password123!",
+                },
+            )
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+            created = await client.post(
+                "/api/v1/chat/conversations",
+                headers=headers,
+                json={},
+            )
+            conv_id = created.json()["id"]
+
+            # Reject fake PNG (invalid magic bytes)
+            bad_res = await client.post(
+                f"/api/v1/chat/conversations/{conv_id}/stream-image",
+                headers=headers,
+                data={"content": "What is this?"},
+                files={"file": ("fake.png", b"not-a-real-image", "image/png")},
+            )
+            assert bad_res.status_code == 400
+
+            # Stream valid PNG observation
+            ok_res = await client.post(
+                f"/api/v1/chat/conversations/{conv_id}/stream-image",
+                headers=headers,
+                data={"content": "Please observe this skin rash photo."},
+                files={"file": ("rash_photo.png", valid_png, "image/png")},
+            )
+            assert ok_res.status_code == 200
+            assert "event: done" in ok_res.text
+
+            # Verify multimodal message + non-diagnostic safety prompt sent to vision LLM
+            system_msg = fake_vision_llm.received_messages[0].content
+            assert "visual observations only" in system_msg.lower()
+            human_content = fake_vision_llm.received_messages[-1].content
+            assert isinstance(human_content, list)
+            assert human_content[0]["type"] == "text"
+            assert "skin rash" in human_content[0]["text"]
+            assert human_content[1]["type"] == "image_url"
+            assert human_content[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stream_image_pattern1_vision_to_rag_citations() -> None:
+    engine = await _setup_test_db()
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    # Seed an active KnowledgeBaseVersion so retrieve_medical_context queries Pinecone
+    async with session_factory() as session:
+        session.add(
+            KnowledgeBaseVersion(
+                version_label="v1",
+                status="active",
+                pinecone_namespace="kb_v1",
+                is_active=True,
+            )
+        )
+        await session.commit()
+
+    class FakePattern1VisionLLM:
+        def __init__(self) -> None:
+            self.ainvoke_calls = []
+            self.received_messages = []
+
+        async def ainvoke(self, messages):
+            self.ainvoke_calls.append(messages)
+            # First ainvoke is Pattern 1 keyword extraction (contains image_url),
+            # second is generate_dynamic_follow_ups (text only).
+            last_content = messages[-1].content
+            if isinstance(last_content, list):
+                return SimpleNamespace(content="ibuprofen 400mg NSAID hypertension caution")
+            return SimpleNamespace(content='["Should I check with my doctor before taking NSAIDs?"]')
+
+        async def astream(self, messages):
+            self.received_messages = messages
+            yield SimpleNamespace(content="Visible ibuprofen label noted [1].")
+
+    class FakeCaptureEmbedder:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def embed_query(self, text: str) -> list[float]:
+            self.queries.append(text)
+            return [0.2] * 384
+
+    class FakeCaptureStore:
+        is_configured = True
+
+        async def query_namespace(self, *, namespace: str, vector: list[float], top_k: int):
+            assert namespace == "kb_v1"
+            return [
+                {
+                    "id": "chunk-1",
+                    "score": 0.89,
+                    "metadata": {
+                        "doc_id": "doc-1",
+                        "document_title": "Hypertension & NSAID Safety",
+                        "source_name": "hypertension_and_nsaid_safety.pdf",
+                        "page": 2,
+                        "text": "NSAIDs such as ibuprofen may raise blood pressure.",
+                    },
+                }
+            ]
+
+    fake_vision = FakePattern1VisionLLM()
+    fake_embedder = FakeCaptureEmbedder()
+    fake_store = FakeCaptureStore()
+
+    async def override_get_db():
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_vision_llm_factory] = lambda: (lambda: fake_vision)
+    app.dependency_overrides[get_kb_embedder] = lambda: fake_embedder
+    app.dependency_overrides[get_kb_vector_store] = lambda: fake_store
+
+    valid_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00"
+        b"\x00\x04\x00\x01\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            reg = await client.post(
+                "/api/v1/auth/register",
+                json={
+                    "email": "pattern1@example.com",
+                    "full_name": "Meera Patel",
+                    "password": "Password123!",
+                },
+            )
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+            created = await client.post("/api/v1/chat/conversations", headers=headers, json={})
+            conv_id = created.json()["id"]
+
+            # Upload image with NO text typed to prove Pattern 1 still retrieves KB RAG
+            res = await client.post(
+                f"/api/v1/chat/conversations/{conv_id}/stream-image",
+                headers=headers,
+                data={"content": ""},
+                files={"file": ("bottle.png", valid_png, "image/png")},
+            )
+            assert res.status_code == 200
+            assert "Hypertension & NSAID Safety" in res.text
+            assert any("ibuprofen 400mg NSAID" in q for q in fake_embedder.queries)
+            assert "NSAIDs such as ibuprofen may raise blood pressure." in (
+                fake_vision.received_messages[0].content
+            )
+    finally:
+        app.dependency_overrides.clear()
+        await engine.dispose()

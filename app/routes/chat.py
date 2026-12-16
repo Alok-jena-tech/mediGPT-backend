@@ -12,14 +12,18 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.image_observer import extract_image_rag_query, validate_and_encode_image
 from app.ai.llm_factory import (
     build_langchain_messages,
     generate_dynamic_follow_ups,
     get_chat_model,
+    get_vision_model,
+    get_vision_model_name,
     stream_chat_tokens,
 )
 from app.ai.report_analyzer import extract_lab_report_text
 from app.ai.safety import (
+    build_medical_image_system_prompt,
     build_medical_system_prompt,
     detect_emergency_symptoms,
 )
@@ -55,6 +59,11 @@ router = APIRouter(prefix="/chat", tags=["AI Medical Chat"])
 def get_llm_factory() -> Callable[[], BaseChatModel]:
     """Return LLM builder function (easily overridable in Pytest)."""
     return get_chat_model
+
+
+def get_vision_llm_factory() -> Callable[[], BaseChatModel]:
+    """Return vision LLM builder function (easily overridable in Pytest)."""
+    return get_vision_model
 
 
 async def _prepare_rag_context(
@@ -198,8 +207,11 @@ async def _stream_chat_response(
     llm_user_text: str,
     rag_query: str,
     title_seed: str,
+    image_data_url: str | None = None,
+    system_prompt_builder: Callable[..., str] = build_medical_system_prompt,
+    model_name_override: str | None = None,
 ) -> StreamingResponse:
-    """Shared SSE streaming flow for plain chat prompts and attached PDF/text reports."""
+    """Shared SSE streaming flow for plain chat prompts, PDF/text reports, and medical images."""
     is_emergency, emergency_msg = detect_emergency_symptoms(llm_user_text[:3000])
 
     # Load last 10 messages for context BEFORE appending the new prompt
@@ -222,7 +234,7 @@ async def _stream_chat_response(
         embedder=embedder,
         vector_store=vector_store,
     )
-    system_prompt = build_medical_system_prompt(
+    system_prompt = system_prompt_builder(
         profile=profile,
         is_emergency=is_emergency,
         rag_context=rag_block,
@@ -231,6 +243,7 @@ async def _stream_chat_response(
         system_prompt=system_prompt,
         history_rows=history_pairs,
         user_message=llm_user_text,
+        image_data_url=image_data_url,
     )
 
     user_msg = Message(
@@ -294,7 +307,7 @@ async def _stream_chat_response(
             emergency_alert=is_emergency,
             follow_ups=follow_ups,
             citations=citations,
-            model_used=f"{settings.LLM_PROVIDER}:{settings.LLM_MODEL}",
+            model_used=f"{settings.LLM_PROVIDER}:{model_name_override or settings.LLM_MODEL}",
         )
         db.add(ai_msg)
         conv.updated_at = datetime.now(UTC)
@@ -411,6 +424,64 @@ async def stream_chat_with_file(
         llm_user_text=llm_prompt,
         rag_query=f"{user_prompt} {extracted_text[:600]}",
         title_seed=content.strip() or Path(safe_name).stem.replace("_", " "),
+    )
+
+
+@router.post("/conversations/{conversation_id}/stream-image")
+async def stream_chat_with_image(
+    conversation_id: UUID,
+    current_user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[AsyncSession, Depends(get_db)],
+    vision_llm_factory: Annotated[
+        Callable[[], BaseChatModel], Depends(get_vision_llm_factory)
+    ],
+    embedder: Annotated[EmbedderProtocol, Depends(get_kb_embedder)],
+    vector_store: Annotated[VectorStoreProtocol, Depends(get_kb_vector_store)],
+    file: Annotated[UploadFile, File(...)],
+    content: Annotated[str, Form()] = "",
+) -> StreamingResponse:
+    """Attach a medical image (.png, .jpg, .jpeg, .webp) and stream safe non-diagnostic observations."""
+    conv = await _get_owned_conversation(db, conversation_id, current_user.id)
+
+    safe_name = _sanitize_filename(file.filename or "medical_image.png")
+    raw_bytes = await file.read()
+    _, data_url = validate_and_encode_image(safe_name, raw_bytes)
+
+    model = vision_llm_factory()
+    user_prompt = (
+        content.strip()
+        or "Please share safe, non-diagnostic observations about this medical image and what questions I should ask a doctor."
+    )
+    visual_keywords = (
+        await extract_image_rag_query(
+            model=model,
+            image_data_url=data_url,
+            user_prompt=user_prompt,
+        )
+        if vector_store.is_configured
+        else ""
+    )
+    rag_search_query = (
+        f"{user_prompt} {visual_keywords}".strip()
+        if visual_keywords
+        else user_prompt
+    )
+    display_text = f"Attached image: {safe_name}\n\n{user_prompt}"
+
+    return await _stream_chat_response(
+        conv=conv,
+        current_user=current_user,
+        db=db,
+        model=model,
+        embedder=embedder,
+        vector_store=vector_store,
+        display_user_text=display_text,
+        llm_user_text=user_prompt,
+        rag_query=rag_search_query,
+        title_seed=content.strip() or Path(safe_name).stem.replace("_", " "),
+        image_data_url=data_url,
+        system_prompt_builder=build_medical_image_system_prompt,
+        model_name_override=get_vision_model_name(),
     )
 
 

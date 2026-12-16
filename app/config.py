@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     # Configurable GenAI / LLM settings
     LLM_PROVIDER: str = "groq"
     LLM_MODEL: str = "openai/gpt-oss-120b"
+    VISION_MODEL: str = ""
     GROQ_API_KEY: str = ""
     OPENAI_API_KEY: str = ""
 

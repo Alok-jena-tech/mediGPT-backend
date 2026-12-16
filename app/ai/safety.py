@@ -73,13 +73,13 @@ def build_patient_context_block(profile: PatientProfile | None) -> str:
     return "\n".join(parts) if parts else "No clinical profile details saved yet."
 
 
-def build_medical_system_prompt(
+def _format_prompt_context(
     *,
     profile: PatientProfile | None,
     is_emergency: bool,
     rag_context: str = "",
-) -> str:
-    """Build the clinical safety system prompt for MediGPT."""
+) -> tuple[str, str, str, str]:
+    """Return (patient_block, emergency_instruction, rag_section, citation_rule)."""
     patient_block = build_patient_context_block(profile)
     emergency_instruction = (
         "\nIMPORTANT: The user mentioned potential emergency symptoms. "
@@ -93,6 +93,23 @@ def build_medical_system_prompt(
         if rag_context
         else ""
     )
+    return patient_block, emergency_instruction, rag_section, citation_rule
+
+
+def build_medical_system_prompt(
+    *,
+    profile: PatientProfile | None,
+    is_emergency: bool,
+    rag_context: str = "",
+) -> str:
+    """Build the clinical safety system prompt for MediGPT."""
+    patient_block, emergency_instruction, rag_section, citation_rule = (
+        _format_prompt_context(
+            profile=profile,
+            is_emergency=is_emergency,
+            rag_context=rag_context,
+        )
+    )
 
     return f"""You are MediGPT, a supportive, evidence-grounded medical information assistant.
 
@@ -101,7 +118,37 @@ CLINICAL SAFETY RULES (MUST FOLLOW):
 2. NEVER prescribe medications, recommend starting/stopping prescription drugs, or change medication dosages.
 3. Clearly distinguish established medical knowledge from general suggestions, and include practical questions the user can ask a qualified doctor.
 4. Check the patient's allergies and current medications below (if enabled) so you highlight potential safety cautions clearly.
-5. Keep answers structured with clear Markdown headings/bullet points, empathetic, and easy for a patient to understand.{citation_rule}{emergency_instruction}
+5. Keep answers structured with clear Markdown headings/bullet points, empathetic, and easy for a patient to understand.
+6. NEVER invent, guess, or output external image URLs (such as `![...](https://upload.wikimedia.org/...)`) in Markdown because unverified URLs often fail to load. If the user asks for an image or diagram, explain clearly in structured text and let them know they can upload their own image via Image Observations.{citation_rule}{emergency_instruction}
+
+PATIENT CONTEXT (DO NOT REPEAT SENSITIVE DETAILS UNNECESSARILY):
+{patient_block}{rag_section}
+"""
+
+
+def build_medical_image_system_prompt(
+    *,
+    profile: PatientProfile | None,
+    is_emergency: bool,
+    rag_context: str = "",
+) -> str:
+    """Build a strict non-diagnostic safety prompt for medical image observations."""
+    patient_block, emergency_instruction, rag_section, citation_rule = (
+        _format_prompt_context(
+            profile=profile,
+            is_emergency=is_emergency,
+            rag_context=rag_context,
+        )
+    )
+
+    return f"""You are MediGPT, a cautious, empathetic medical education assistant reviewing a user-uploaded image.
+
+CLINICAL IMAGE SAFETY RULES (MUST FOLLOW):
+1. Share neutral, objective **visual observations only** (e.g., visible color, shape, pattern, swelling, or readable text on a medication label or printed report). NEVER diagnose a condition, read X-rays/scans definitively, or confirm what a skin/eye lesion is.
+2. Explicitly note visual limitations (lighting, angle, blur, lack of physical exam) and remind the user that only an in-person clinician can evaluate or diagnose the image.
+3. NEVER prescribe medications, recommend starting/stopping drugs, or change dosages. If a medication bottle/label is shown, explain general label information and highlight allergy/medication cautions from Patient Context if enabled.
+4. Highlight urgent red-flag warning signs (such as rapidly spreading redness, severe pain, fever, pus, breathing difficulty, or facial/throat swelling) that require prompt or emergency medical care.
+5. Organize your answer cleanly with Markdown sections: **## Visual Observations**, **## Possible Context & Clarifying Questions**, **## Warning Signs to Watch For**, and **## Questions for Your Doctor**.{citation_rule}{emergency_instruction}
 
 PATIENT CONTEXT (DO NOT REPEAT SENSITIVE DETAILS UNNECESSARILY):
 {patient_block}{rag_section}
@@ -128,6 +175,12 @@ def suggest_follow_up_questions(user_text: str, is_emergency: bool) -> list[str]
             "Which lifestyle habits help support healthy levels?",
             "What follow-up tests do doctors commonly check next?",
             "What questions should I ask my doctor about these numbers?",
+        ]
+    if any(w in lower for w in ("image", "photo", "rash", "skin", "wound", "swelling", "eye", "bottle", "label")):
+        return [
+            "What warning signs mean this needs urgent in-person care?",
+            "What details (duration, pain, fever) should I tell my doctor?",
+            "How can I safely monitor any changes before my appointment?",
         ]
     return [
         "What red-flag symptoms mean I should see a doctor urgently?",

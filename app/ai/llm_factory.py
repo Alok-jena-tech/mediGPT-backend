@@ -14,8 +14,24 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 
-def get_chat_model() -> BaseChatModel:
-    """Return a configured LangChain chat model (Groq by default, OpenAI optional)."""
+DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
+DEFAULT_OPENAI_VISION_MODEL = "gpt-4o-mini"
+
+
+def get_vision_model_name() -> str:
+    """Resolve the configured multimodal vision model for the active provider."""
+    configured = settings.VISION_MODEL.strip()
+    if configured:
+        return configured
+
+    provider = settings.LLM_PROVIDER.strip().lower()
+    if provider == "openai":
+        return DEFAULT_OPENAI_VISION_MODEL
+    return DEFAULT_GROQ_VISION_MODEL
+
+
+def _build_chat_model(model_name: str) -> BaseChatModel:
+    """Instantiate a streaming LangChain chat model for the configured provider."""
     provider = settings.LLM_PROVIDER.strip().lower()
 
     if provider == "groq":
@@ -26,7 +42,7 @@ def get_chat_model() -> BaseChatModel:
             )
         return ChatGroq(
             api_key=settings.GROQ_API_KEY,
-            model=settings.LLM_MODEL,
+            model=model_name,
             temperature=0.2,
             streaming=True,
         )
@@ -39,7 +55,7 @@ def get_chat_model() -> BaseChatModel:
             )
         return ChatOpenAI(
             api_key=settings.OPENAI_API_KEY,
-            model=settings.LLM_MODEL,
+            model=model_name,
             temperature=0.2,
             streaming=True,
         )
@@ -50,20 +66,42 @@ def get_chat_model() -> BaseChatModel:
     )
 
 
+def get_chat_model() -> BaseChatModel:
+    """Return the configured text chat model (Groq by default, OpenAI optional)."""
+    return _build_chat_model(settings.LLM_MODEL)
+
+
+def get_vision_model() -> BaseChatModel:
+    """Return a vision-capable multimodal chat model for medical image observations."""
+    return _build_chat_model(get_vision_model_name())
+
+
 def build_langchain_messages(
     *,
     system_prompt: str,
     history_rows: list[tuple[str, str]],
     user_message: str,
+    image_data_url: str | None = None,
 ) -> list[BaseMessage]:
-    """Convert conversation history into LangChain message objects."""
+    """Convert conversation history and optional image attachment into LangChain messages."""
     lc_messages: list[BaseMessage] = [SystemMessage(content=system_prompt)]
     for role, content in history_rows:
         if role == "user":
             lc_messages.append(HumanMessage(content=content))
         elif role == "assistant":
             lc_messages.append(AIMessage(content=content))
-    lc_messages.append(HumanMessage(content=user_message))
+
+    if image_data_url:
+        lc_messages.append(
+            HumanMessage(
+                content=[
+                    {"type": "text", "text": user_message},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ]
+            )
+        )
+    else:
+        lc_messages.append(HumanMessage(content=user_message))
     return lc_messages
 
 
