@@ -28,6 +28,7 @@ dependencies = [
     "pinecone>=5.0.0,<7.0.0",
     "pypdf>=5.0.0,<6.0.0",
     "python-multipart>=0.0.12,<1.0.0",
+    "edge-tts>=7.0.0,<8.0.0",
 ]
 
 [project.optional-dependencies]

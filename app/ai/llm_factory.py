@@ -16,6 +16,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b"
 DEFAULT_OPENAI_VISION_MODEL = "gpt-4o-mini"
+DEFAULT_GROQ_VOICE_MODEL = "openai/gpt-oss-20b"
 
 
 def get_vision_model_name() -> str:
@@ -30,7 +31,21 @@ def get_vision_model_name() -> str:
     return DEFAULT_GROQ_VISION_MODEL
 
 
-def _build_chat_model(model_name: str) -> BaseChatModel:
+def get_voice_chat_model_name() -> str:
+    """Resolve a low-latency chat model for real-time voice replies."""
+    configured = settings.VOICE_LLM_MODEL.strip()
+    if configured:
+        return configured
+
+    provider = settings.LLM_PROVIDER.strip().lower()
+    if provider == "groq":
+        return DEFAULT_GROQ_VOICE_MODEL
+    return settings.LLM_MODEL
+
+
+def _build_chat_model(
+    model_name: str, *, max_tokens: int | None = None
+) -> BaseChatModel:
     """Instantiate a streaming LangChain chat model for the configured provider."""
     provider = settings.LLM_PROVIDER.strip().lower()
 
@@ -44,6 +59,7 @@ def _build_chat_model(model_name: str) -> BaseChatModel:
             api_key=settings.GROQ_API_KEY,
             model=model_name,
             temperature=0.2,
+            max_tokens=max_tokens,
             streaming=True,
         )
 
@@ -57,6 +73,7 @@ def _build_chat_model(model_name: str) -> BaseChatModel:
             api_key=settings.OPENAI_API_KEY,
             model=model_name,
             temperature=0.2,
+            max_tokens=max_tokens,
             streaming=True,
         )
 
@@ -69,6 +86,11 @@ def _build_chat_model(model_name: str) -> BaseChatModel:
 def get_chat_model() -> BaseChatModel:
     """Return the configured text chat model (Groq by default, OpenAI optional)."""
     return _build_chat_model(settings.LLM_MODEL)
+
+
+def get_voice_chat_model() -> BaseChatModel:
+    """Return a fast chat model tuned for short, low-latency voice responses."""
+    return _build_chat_model(get_voice_chat_model_name(), max_tokens=1024)
 
 
 def get_vision_model() -> BaseChatModel:

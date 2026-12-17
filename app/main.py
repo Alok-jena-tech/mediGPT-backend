@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.config import settings
 from app.database import check_db_health, create_tables, engine
-from app.routes import auth, chat, kb, patient
+from app.routes import auth, chat, kb, patient, voice
 
 logger = logging.getLogger(__name__)
 
@@ -59,3 +59,4 @@ app.include_router(auth.router, prefix="/api/v1")
 app.include_router(patient.router, prefix="/api/v1")
 app.include_router(chat.router, prefix="/api/v1")
 app.include_router(kb.router, prefix="/api/v1")
+app.include_router(voice.router, prefix="/api/v1")

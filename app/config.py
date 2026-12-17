@@ -41,5 +41,11 @@ class Settings(BaseSettings):
     RAG_TOP_K: int = 4
     RAG_MIN_SCORE: float = 0.25
 
+    # Multilingual Voice Assistant (Whisper STT + TTS + Local Audio Storage)
+    WHISPER_MODEL: str = ""
+    VOICE_LLM_MODEL: str = ""
+    TTS_PROVIDER: str = "edge"  # "edge" | "openai" | "groq"
+    VOICE_UPLOAD_DIR: str = "uploads/voice"
+
 
 settings = Settings()

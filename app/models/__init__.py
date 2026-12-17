@@ -2,6 +2,7 @@ from app.models.chat import Conversation, Message
 from app.models.kb import KnowledgeBaseVersion, KnowledgeDocument
 from app.models.patient import PatientProfile
 from app.models.user import User
+from app.models.voice import VoiceSession, VoiceTurn
 
 __all__ = [
     "Conversation",
@@ -10,4 +11,6 @@ __all__ = [
     "Message",
     "PatientProfile",
     "User",
+    "VoiceSession",
+    "VoiceTurn",
 ]
