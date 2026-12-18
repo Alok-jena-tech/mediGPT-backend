@@ -266,19 +266,19 @@ async def submit_voice_turn(
         ),
     )
 
-    # Load recent turns + profile for conversational context
+    # Load up to 4 recent turns (trimmed) to stay safely within free-tier TPM limits
     recent_turns = (
         await db.scalars(
             select(VoiceTurn)
             .where(VoiceTurn.session_id == sess.id)
             .order_by(desc(VoiceTurn.created_at))
-            .limit(6)
+            .limit(4)
         )
     ).all()
     history_pairs: list[tuple[str, str]] = []
     for past in reversed(recent_turns):
-        history_pairs.append(("user", past.transcript))
-        history_pairs.append(("assistant", past.assistant_text))
+        history_pairs.append(("user", past.transcript[:400]))
+        history_pairs.append(("assistant", past.assistant_text[:600]))
 
     profile = await db.scalar(
         select(PatientProfile).where(PatientProfile.user_id == current_user.id)

@@ -4,8 +4,10 @@ from pathlib import Path
 
 import edge_tts
 from fastapi import HTTPException, status
+from groq import APIStatusError as GroqAPIStatusError
 from groq import AsyncGroq
 from langchain_core.language_models.chat_models import BaseChatModel
+from openai import APIStatusError as OpenAIAPIStatusError
 from openai import AsyncOpenAI
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -228,32 +230,44 @@ async def transcribe_audio_with_whisper(
 
     file_tuple = (filename, audio_bytes)
 
-    if provider == "openai" or (not settings.GROQ_API_KEY and settings.OPENAI_API_KEY):
-        if not settings.OPENAI_API_KEY:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="OPENAI_API_KEY is required for Whisper speech-to-text.",
+    try:
+        if provider == "openai" or (not settings.GROQ_API_KEY and settings.OPENAI_API_KEY):
+            if not settings.OPENAI_API_KEY:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="OPENAI_API_KEY is required for Whisper speech-to-text.",
+                )
+            client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+            res = await client.audio.transcriptions.create(
+                file=file_tuple,
+                model=model_name if provider == "openai" else "whisper-1",
+                response_format="verbose_json",
+                **(({"language": lang_hint}) if lang_hint else {}),
             )
-        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
-        res = await client.audio.transcriptions.create(
-            file=file_tuple,
-            model=model_name if provider == "openai" else "whisper-1",
-            response_format="verbose_json",
-            **(({"language": lang_hint}) if lang_hint else {}),
-        )
-    else:
-        if not settings.GROQ_API_KEY:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="GROQ_API_KEY is required for Whisper speech-to-text.",
+        else:
+            if not settings.GROQ_API_KEY:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="GROQ_API_KEY is required for Whisper speech-to-text.",
+                )
+            client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+            res = await client.audio.transcriptions.create(
+                file=file_tuple,
+                model=model_name,
+                response_format="verbose_json",
+                **(({"language": lang_hint}) if lang_hint else {}),
             )
-        client = AsyncGroq(api_key=settings.GROQ_API_KEY)
-        res = await client.audio.transcriptions.create(
-            file=file_tuple,
-            model=model_name,
-            response_format="verbose_json",
-            **(({"language": lang_hint}) if lang_hint else {}),
-        )
+    except (GroqAPIStatusError, OpenAIAPIStatusError) as exc:
+        logger.warning("Whisper STT failed (%s): %s", exc.status_code, exc)
+        if exc.status_code in (413, 429):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Voice transcription rate limit reached. Please wait a few seconds and try again.",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not transcribe audio right now. Please try speaking again.",
+        ) from exc
 
     transcript = str(getattr(res, "text", "") or "").strip()
     if not transcript:
@@ -327,7 +341,19 @@ async def generate_voice_medical_reply(
         history_rows=history_pairs,
         user_message=transcript,
     )
-    response = await model.ainvoke(lc_messages)
+    try:
+        response = await model.ainvoke(lc_messages)
+    except (GroqAPIStatusError, OpenAIAPIStatusError) as exc:
+        logger.warning("Voice LLM failed (%s): %s", exc.status_code, exc)
+        if exc.status_code in (413, 429):
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="AI voice rate limit reached. Please wait a few seconds and try again.",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to reach the AI model right now. Please try again.",
+        ) from exc
     raw_reply = (
         response.content.strip()
         if isinstance(response.content, str) and response.content.strip()
