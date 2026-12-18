@@ -79,7 +79,7 @@ def _build_chat_model(
 
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        detail=f"Unsupported LLM_PROVIDER: {settings.LLM_PROVIDER}",
+        detail=f"Unsupported LLM_PROVIDER: {provider}",
     )
 
 
@@ -131,9 +131,17 @@ async def stream_chat_tokens(
     *,
     model: BaseChatModel,
     messages: list[BaseMessage],
+    usage_out: dict[str, int] | None = None,
 ) -> AsyncIterator[str]:
     """Stream text chunks from any LangChain chat model asynchronously."""
     async for chunk in model.astream(messages):
+        if usage_out is not None:
+            meta = getattr(chunk, "usage_metadata", None)
+            if isinstance(meta, dict):
+                if meta.get("input_tokens"):
+                    usage_out["input_tokens"] = int(meta["input_tokens"])
+                if meta.get("output_tokens"):
+                    usage_out["output_tokens"] = int(meta["output_tokens"])
         text = chunk.content if isinstance(chunk.content, str) else ""
         if text:
             yield text

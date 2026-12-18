@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,9 +22,11 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.llm_factory import get_voice_chat_model, get_voice_chat_model_name
+from app.ai.usage_tracker import estimate_tokens_from_text, record_ai_usage
 from app.ai.voice_assistant import (
     LANGUAGE_CATALOG,
     generate_voice_medical_reply,
+    get_whisper_model_name,
     normalize_language_code,
     synthesize_speech,
     transcribe_audio_with_whisper,
@@ -253,6 +256,7 @@ async def submit_voice_turn(
     user_key = f"{current_user.id}/{turn_id}_user{user_ext}"
 
     # Run Whisper STT and user audio save concurrently to minimize turnaround latency
+    stt_started_at = time.perf_counter()
     (transcript, detected_lang), storage_backend = await asyncio.gather(
         stt_fn(
             audio_bytes=raw_bytes,
@@ -265,6 +269,7 @@ async def submit_voice_turn(
             content_type=user_mime,
         ),
     )
+    stt_latency_ms = int((time.perf_counter() - stt_started_at) * 1000)
 
     # Load up to 4 recent turns (trimmed) to stay safely within free-tier TPM limits
     recent_turns = (
@@ -284,10 +289,12 @@ async def submit_voice_turn(
         select(PatientProfile).where(PatientProfile.user_id == current_user.id)
     )
     model = voice_llm_factory()
+    voice_model_name = get_voice_chat_model_name()
 
     target_lang = (
         detected_lang if requested_lang == "auto" else requested_lang
     )
+    llm_started_at = time.perf_counter()
     reply_text, citations, is_emergency, should_end_session = (
         await generate_voice_medical_reply(
             db=db,
@@ -300,11 +307,14 @@ async def submit_voice_turn(
             target_language=target_lang,
         )
     )
+    llm_latency_ms = int((time.perf_counter() - llm_started_at) * 1000)
 
+    tts_started_at = time.perf_counter()
     tts_bytes, tts_mime, tts_ext, tts_voice = await tts_fn(
         text=reply_text,
         language_code=target_lang,
     )
+    tts_latency_ms = int((time.perf_counter() - tts_started_at) * 1000)
 
     assistant_key: str | None = None
     assistant_audio_b64: str | None = None
@@ -335,10 +345,44 @@ async def submit_voice_turn(
         storage_backend=storage_backend,
         citations=citations,
         emergency_alert=is_emergency,
-        model_used=f"{settings.LLM_PROVIDER}:{get_voice_chat_model_name()}",
+        model_used=f"{settings.LLM_PROVIDER}:{voice_model_name}",
         tts_voice=tts_voice,
     )
     db.add(turn)
+
+    await record_ai_usage(
+        db=db,
+        user_id=current_user.id,
+        feature="voice_stt",
+        provider=settings.LLM_PROVIDER,
+        model_name=get_whisper_model_name(),
+        input_tokens=max(1, len(raw_bytes) // 320),
+        output_tokens=estimate_tokens_from_text(transcript),
+        latency_ms=stt_latency_ms,
+        status="success",
+    )
+    await record_ai_usage(
+        db=db,
+        user_id=current_user.id,
+        feature="voice_llm",
+        provider=settings.LLM_PROVIDER,
+        model_name=voice_model_name,
+        input_tokens=estimate_tokens_from_text(transcript) + 350,
+        output_tokens=estimate_tokens_from_text(reply_text),
+        latency_ms=llm_latency_ms,
+        status="success",
+    )
+    await record_ai_usage(
+        db=db,
+        user_id=current_user.id,
+        feature="voice_tts",
+        provider=settings.TTS_PROVIDER,
+        model_name=tts_voice or settings.TTS_PROVIDER,
+        input_tokens=estimate_tokens_from_text(reply_text),
+        output_tokens=0,
+        latency_ms=tts_latency_ms,
+        status="success",
+    )
 
     if sess.title == "New Voice Consultation":
         sess.title = _make_voice_title(transcript)

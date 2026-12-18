@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from app.ai.safety import (
     build_medical_system_prompt,
     detect_emergency_symptoms,
 )
+from app.ai.usage_tracker import estimate_tokens_from_text, record_ai_usage
 from app.config import settings
 from app.database import get_db
 from app.models.chat import Conversation, Message
@@ -210,6 +212,7 @@ async def _stream_chat_response(
     image_data_url: str | None = None,
     system_prompt_builder: Callable[..., str] = build_medical_system_prompt,
     model_name_override: str | None = None,
+    usage_feature: str = "chat",
 ) -> StreamingResponse:
     """Shared SSE streaming flow for plain chat prompts, PDF/text reports, and medical images."""
     is_emergency, emergency_msg = detect_emergency_symptoms(llm_user_text[:3000])
@@ -261,6 +264,12 @@ async def _stream_chat_response(
     await db.commit()
     await db.refresh(user_msg)
 
+    active_provider = settings.LLM_PROVIDER
+    active_model_name = model_name_override or settings.LLM_MODEL
+    est_prompt_tokens = estimate_tokens_from_text(
+        f"{system_prompt}\n{llm_user_text}"
+    ) + sum(estimate_tokens_from_text(text) for _, text in history_pairs) + (500 if image_data_url else 0)
+
     async def event_stream():
         yield _sse_event(
             "meta",
@@ -273,13 +282,31 @@ async def _stream_chat_response(
             },
         )
 
+        started_at = time.perf_counter()
+        token_usage: dict[str, int] = {}
         collected_chunks: list[str] = []
         try:
-            async for token in stream_chat_tokens(model=model, messages=lc_messages):
+            async for token in stream_chat_tokens(
+                model=model,
+                messages=lc_messages,
+                usage_out=token_usage,
+            ):
                 collected_chunks.append(token)
                 yield _sse_event("token", {"token": token})
         except Exception as exc:  # noqa: BLE001
             logger.warning("LLM streaming failed (%s): %s", type(exc).__name__, exc)
+            await record_ai_usage(
+                db=db,
+                user_id=current_user.id,
+                feature=usage_feature,
+                provider=active_provider,
+                model_name=active_model_name,
+                input_tokens=est_prompt_tokens,
+                output_tokens=0,
+                latency_ms=int((time.perf_counter() - started_at) * 1000),
+                status="error",
+            )
+            await db.commit()
             yield _sse_event(
                 "error",
                 {"message": "Unable to generate AI response right now. Check your LLM API key."},
@@ -307,9 +334,20 @@ async def _stream_chat_response(
             emergency_alert=is_emergency,
             follow_ups=follow_ups,
             citations=citations,
-            model_used=f"{settings.LLM_PROVIDER}:{model_name_override or settings.LLM_MODEL}",
+            model_used=f"{active_provider}:{active_model_name}",
         )
         db.add(ai_msg)
+        await record_ai_usage(
+            db=db,
+            user_id=current_user.id,
+            feature=usage_feature,
+            provider=active_provider,
+            model_name=active_model_name,
+            input_tokens=token_usage.get("input_tokens") or est_prompt_tokens,
+            output_tokens=token_usage.get("output_tokens") or estimate_tokens_from_text(full_reply),
+            latency_ms=int((time.perf_counter() - started_at) * 1000),
+            status="success",
+        )
         conv.updated_at = datetime.now(UTC)
         await db.commit()
         await db.refresh(ai_msg)
@@ -424,6 +462,7 @@ async def stream_chat_with_file(
         llm_user_text=llm_prompt,
         rag_query=f"{user_prompt} {extracted_text[:600]}",
         title_seed=content.strip() or Path(safe_name).stem.replace("_", " "),
+        usage_feature="chat_file",
     )
 
 
@@ -448,19 +487,30 @@ async def stream_chat_with_image(
     _, data_url = validate_and_encode_image(safe_name, raw_bytes)
 
     model = vision_llm_factory()
+    vision_model_name = get_vision_model_name()
     user_prompt = (
         content.strip()
         or "Please share safe, non-diagnostic observations about this medical image and what questions I should ask a doctor."
     )
-    visual_keywords = (
-        await extract_image_rag_query(
+    visual_keywords = ""
+    if vector_store.is_configured:
+        kw_started_at = time.perf_counter()
+        visual_keywords = await extract_image_rag_query(
             model=model,
             image_data_url=data_url,
             user_prompt=user_prompt,
         )
-        if vector_store.is_configured
-        else ""
-    )
+        await record_ai_usage(
+            db=db,
+            user_id=current_user.id,
+            feature="image",
+            provider=settings.LLM_PROVIDER,
+            model_name=vision_model_name,
+            input_tokens=estimate_tokens_from_text(user_prompt) + 500,
+            output_tokens=estimate_tokens_from_text(visual_keywords),
+            latency_ms=int((time.perf_counter() - kw_started_at) * 1000),
+            status="success",
+        )
     rag_search_query = (
         f"{user_prompt} {visual_keywords}".strip()
         if visual_keywords
@@ -481,7 +531,8 @@ async def stream_chat_with_image(
         title_seed=content.strip() or Path(safe_name).stem.replace("_", " "),
         image_data_url=data_url,
         system_prompt_builder=build_medical_image_system_prompt,
-        model_name_override=get_vision_model_name(),
+        model_name_override=vision_model_name,
+        usage_feature="image",
     )
 
 
@@ -563,6 +614,10 @@ async def regenerate_assistant_message(
         user_message=last_user_msg.content,
     )
 
+    est_prompt_tokens = estimate_tokens_from_text(
+        f"{system_prompt}\n{last_user_msg.content}"
+    ) + sum(estimate_tokens_from_text(text) for _, text in history_pairs)
+
     async def event_stream():
         yield _sse_event(
             "meta",
@@ -575,13 +630,31 @@ async def regenerate_assistant_message(
             },
         )
 
+        started_at = time.perf_counter()
+        token_usage: dict[str, int] = {}
         collected: list[str] = []
         try:
-            async for token in stream_chat_tokens(model=model, messages=lc_messages):
+            async for token in stream_chat_tokens(
+                model=model,
+                messages=lc_messages,
+                usage_out=token_usage,
+            ):
                 collected.append(token)
                 yield _sse_event("token", {"token": token})
         except Exception as exc:  # noqa: BLE001
             logger.warning("LLM regenerate failed (%s): %s", type(exc).__name__, exc)
+            await record_ai_usage(
+                db=db,
+                user_id=current_user.id,
+                feature="chat",
+                provider=settings.LLM_PROVIDER,
+                model_name=settings.LLM_MODEL,
+                input_tokens=est_prompt_tokens,
+                output_tokens=0,
+                latency_ms=int((time.perf_counter() - started_at) * 1000),
+                status="error",
+            )
+            await db.commit()
             yield _sse_event(
                 "error",
                 {"message": "Unable to regenerate response right now."},
@@ -599,6 +672,17 @@ async def regenerate_assistant_message(
         )
         target_msg.citations = citations
         target_msg.model_used = f"{settings.LLM_PROVIDER}:{settings.LLM_MODEL}"
+        await record_ai_usage(
+            db=db,
+            user_id=current_user.id,
+            feature="chat",
+            provider=settings.LLM_PROVIDER,
+            model_name=settings.LLM_MODEL,
+            input_tokens=token_usage.get("input_tokens") or est_prompt_tokens,
+            output_tokens=token_usage.get("output_tokens") or estimate_tokens_from_text(new_content),
+            latency_ms=int((time.perf_counter() - started_at) * 1000),
+            status="success",
+        )
         conv.updated_at = datetime.now(UTC)
         await db.commit()
         await db.refresh(target_msg)
